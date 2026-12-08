@@ -1,0 +1,14 @@
+{
+  "name": "claude-delegate",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server: delegate tasks or background jobs to a second Claude Code session on another account",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}
