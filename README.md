@@ -30,11 +30,26 @@ Exemple (lecture HubSpot avec un jeton en lecture seule) :
 
 ```json
 {
-  "prompt": "Avec curl et $HUBSPOT_TOKEN, liste les 10 dernières entreprises créées dans HubSpot.",
+  "prompt": "Liste les 10 dernières entreprises HubSpot avec : curl -s --variable %HUBSPOT_TOKEN --expand-header \"Authorization: Bearer {{HUBSPOT_TOKEN}}\" \"https://api.hubapi.com/crm/v3/objects/companies?limit=10\"",
   "env_files": { "HUBSPOT_TOKEN": "C:\\Users\\moi\\.edflex-hubspot-readonly-token" },
   "extra_allowed_tools": ["Bash(curl *)"]
 }
 ```
+
+### Utiliser le jeton sans `$` dans la commande
+
+La seconde session refuse une commande qui contient `$HUBSPOT_TOKEN` : elle ne peut pas vérifier ce que la variable
+deviendra avant de l'exécuter, donc la règle `Bash(curl *)` ne s'applique pas. Il faut que le programme lise lui-même
+la variable. curl le fait depuis la version 8.3 :
+
+```bash
+curl -s --variable %HUBSPOT_TOKEN --expand-header "Authorization: Bearer {{HUBSPOT_TOKEN}}" "https://api.hubapi.com/..."
+```
+
+- `--variable %NOM` : curl lit la variable d'environnement `NOM` (le `%` veut dire « depuis l'environnement »).
+- `--expand-header` : curl remplace `{{NOM}}` dans l'en-tête.
+
+Le prompt délégué doit donner la commande sous cette forme. Ça évite de passer par `node -e`.
 
 À savoir : `Bash(node *)` permet d'exécuter n'importe quel code (`node -e`). Ne le donner qu'à l'appel qui en a besoin.
 
