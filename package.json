@@ -1,6 +1,6 @@
 {
   "name": "claude-delegate",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "MCP server: delegate tasks or background jobs to a second Claude Code session on another account",

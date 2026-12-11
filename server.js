@@ -4,11 +4,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { loadConfig, runClaude, accountStatus } from './lib.js';
+import { loadConfig, runClaude, accountStatus, resolveCallEnv, mergeTools } from './lib.js';
 import { startJob, waitJob, cancelJob, listJobs } from './jobs.js';
 
 const config = loadConfig();
-const server = new McpServer({ name: 'claude-delegate', version: '0.2.0' });
+const server = new McpServer({ name: 'claude-delegate', version: '0.3.0' });
 
 const run = (common) => ({
   claudeBin: config.claudeBin,
@@ -25,6 +25,26 @@ const promptSchema = z.string().min(1).describe('La demande complète, autonome 
 const cwdSchema = z.string().optional().describe(`Dossier de travail absolu. Par défaut : ${config.defaultCwd}`);
 const modelSchema = z.string().optional().describe(`Modèle de la seconde session (sonnet, haiku, opus ou identifiant complet). Par défaut : ${config.model || 'celui du terminal'}. Préférer sonnet ou haiku pour les lots : opus vide vite le forfait.`);
 const sessionSchema = z.string().optional().describe("session_id d'un appel ou d'un job précédent, pour reprendre la même conversation là où elle s'est arrêtée.");
+const envFilesSchema = z.record(z.string(), z.string()).optional().describe(
+  'Jetons et secrets pour cet appel : { NOM_VARIABLE: "chemin absolu du fichier" }. Le serveur lit le fichier et donne son contenu ' +
+  'à la seconde session dans la variable NOM_VARIABLE (ex. { "HUBSPOT_TOKEN": "C:\\\\Users\\\\moi\\\\.hubspot-token" }). ' +
+  "À préférer à env pour tout secret : la valeur n'apparaît jamais dans la conversation. Dire à la seconde session d'utiliser $NOM_VARIABLE.",
+);
+const envSchema = z.record(z.string(), z.string()).optional().describe(
+  'Variables d’environnement non secrètes pour cet appel : { NOM: "valeur" }. Pour un jeton, utiliser env_files. ' +
+  'Les variables CLAUDE_*, ANTHROPIC_*, PATH, HOME, etc. sont refusées.',
+);
+const extraToolsSchema = z.array(z.string()).optional().describe(
+  `Outils à autoriser en plus pour cet appel seulement, au format Claude Code (ex. ["Bash(curl *)", "Bash(node *)"]). ` +
+  `Toujours autorisés : ${config.allowedTools.join(', ') || 'aucun'}. N'ajouter que ce dont la tâche a besoin.`,
+);
+const callSchemas = { env_files: envFilesSchema, env: envSchema, extra_allowed_tools: extraToolsSchema };
+
+// Réglages propres à un appel : variables (fichiers lus ici) et outils en plus de ceux du serveur.
+const callOptions = ({ env, env_files, extra_allowed_tools }) => ({
+  env: resolveCallEnv({ env, envFiles: env_files }),
+  allowedTools: mergeTools(config.allowedTools, extra_allowed_tools),
+});
 
 function formatJob(j) {
   const lines = [`job_id: ${j.jobId}`, `statut: ${j.status}`, `démarré: ${j.startedAt} (${j.elapsedS} s)`];
@@ -47,10 +67,13 @@ server.registerTool(
     description:
       "Délègue une tâche courte (moins de 10 minutes) à une seconde session Claude Code sur ce Mac, sur un autre compte Claude, " +
       "avec accès aux fichiers locaux. Attend sa réponse finale. Pour une tâche longue, utiliser start_claude_code_job.",
-    inputSchema: { prompt: promptSchema, cwd: cwdSchema, session_id: sessionSchema, model: modelSchema },
+    inputSchema: { prompt: promptSchema, cwd: cwdSchema, session_id: sessionSchema, model: modelSchema, ...callSchemas },
   },
-  safe(async ({ prompt, cwd, session_id, model }) => {
-    const r = await runClaude(run({ ...(model ? { model } : {}), prompt, cwd: cwd || config.defaultCwd, sessionId: session_id, timeoutMs: config.timeoutMs }));
+  safe(async ({ prompt, cwd, session_id, model, ...call }) => {
+    const r = await runClaude(run({
+      ...(model ? { model } : {}), ...callOptions(call),
+      prompt, cwd: cwd || config.defaultCwd, sessionId: session_id, timeoutMs: config.timeoutMs,
+    }));
     const footer = r.sessionId ? `\n\n[session_id: ${r.sessionId}]` : '';
     return text(`${r.text}${footer}`, r.isError);
   }),
@@ -66,11 +89,12 @@ server.registerTool(
     inputSchema: {
       prompt: promptSchema, cwd: cwdSchema, session_id: sessionSchema, model: modelSchema,
       label: z.string().optional().describe('Libellé court pour retrouver le job (ex. « UK lot 20 »).'),
+      ...callSchemas,
     },
   },
-  safe(async ({ prompt, cwd, session_id, label, model }) => {
+  safe(async ({ prompt, cwd, session_id, label, model, ...call }) => {
     const j = startJob(run({
-      ...(model ? { model } : {}),
+      ...(model ? { model } : {}), ...callOptions(call),
       jobsDir: config.jobsDir, prompt, cwd: cwd || config.defaultCwd, sessionId: session_id, label, jobTimeoutMs: config.jobTimeoutMs,
     }));
     return text(`job_id: ${j.jobId}\nstatut: running${label ? `\nlibellé: ${label}` : ''}${j.model ? `\nmodèle: ${j.model}` : ''}\nSuivre avec get_claude_code_job (wait_seconds pour attendre).`);

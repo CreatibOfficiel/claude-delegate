@@ -162,3 +162,87 @@ describe('serveur MCP, choix du modèle', () => {
     } finally { await client.close(); }
   });
 });
+
+describe('serveur MCP, jetons et outils par appel', () => {
+  const tmp = async () => {
+    const { mkdtempSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const d = mkdtempSync(join(tmpdir(), 'cdel-call-'));
+    const token = join(d, 'token');
+    writeFileSync(token, 'pat-secret\n');
+    return { d, token, rec: join(d, 'rec.json'), jobs: join(d, 'jobs') };
+  };
+  const recOf = async (rec) => JSON.parse((await import('node:fs')).readFileSync(rec, 'utf8'));
+
+  test('les deux outils exposent env_files, env et extra_allowed_tools', async () => {
+    const client = await connect();
+    try {
+      const { tools } = await client.listTools();
+      for (const n of ['ask_claude_code', 'start_claude_code_job']) {
+        const props = tools.find((t) => t.name === n).inputSchema.properties;
+        for (const p of ['env_files', 'env', 'extra_allowed_tools']) assert.ok(p in props, `${n}.${p}`);
+      }
+    } finally { await client.close(); }
+  });
+
+  test('ask_claude_code : le jeton du fichier arrive, sans apparaître dans la réponse', async () => {
+    const { token, rec } = await tmp();
+    const client = await connect({ FAKE_RECORD: rec, FAKE_PROBE: 'HUBSPOT_TOKEN' });
+    try {
+      const r = await client.callTool({ name: 'ask_claude_code', arguments: { prompt: 'x', env_files: { HUBSPOT_TOKEN: token } } });
+      assert.ok(!r.isError, r.content[0].text);
+      assert.doesNotMatch(r.content[0].text, /pat-secret/);
+      assert.equal((await recOf(rec)).probe, 'pat-secret');
+    } finally { await client.close(); }
+  });
+
+  test('ask_claude_code : outils en plus de ceux du serveur, pour cet appel seulement', async () => {
+    const { rec } = await tmp();
+    const client = await connect({ FAKE_RECORD: rec, CLAUDE_DELEGATE_ALLOWED_TOOLS: 'Read,Bash(git *)' });
+    try {
+      await client.callTool({ name: 'ask_claude_code', arguments: { prompt: 'x', extra_allowed_tools: ['Bash(curl *)'] } });
+      const argv = (await recOf(rec)).argv;
+      assert.equal(argv[argv.indexOf('--allowedTools') + 1], 'Read,Bash(git *),Bash(curl *)');
+      await client.callTool({ name: 'ask_claude_code', arguments: { prompt: 'y' } });
+      const next = (await recOf(rec)).argv;
+      assert.equal(next[next.indexOf('--allowedTools') + 1], 'Read,Bash(git *)');
+    } finally { await client.close(); }
+  });
+
+  test('start_claude_code_job : jeton et outils passent aussi au job', async () => {
+    const { token, rec, jobs } = await tmp();
+    const client = await connect({ FAKE_RECORD: rec, FAKE_PROBE: 'HUBSPOT_TOKEN', CLAUDE_DELEGATE_JOBS_DIR: jobs });
+    try {
+      const s = await client.callTool({ name: 'start_claude_code_job', arguments: {
+        prompt: 'x', env_files: { HUBSPOT_TOKEN: token }, extra_allowed_tools: ['Bash(node *)'],
+      } });
+      assert.ok(!s.isError, s.content[0].text);
+      const jobId = s.content[0].text.match(/job_id: (\S+)/)[1];
+      const g = await client.callTool({ name: 'get_claude_code_job', arguments: { job_id: jobId, wait_seconds: 10 } });
+      assert.match(g.content[0].text, /done/);
+      const r = await recOf(rec);
+      assert.equal(r.probe, 'pat-secret');
+      assert.ok(r.argv.join(' ').includes('Bash(node *)'));
+      // le secret n'est pas écrit dans les fichiers du job
+      const { readFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      assert.doesNotMatch(readFileSync(join(jobs, jobId, 'meta.json'), 'utf8'), /pat-secret/);
+    } finally { await client.close(); }
+  });
+
+  test('variable réservée ou fichier absent : erreur d’outil, claude pas lancé', async () => {
+    const { rec } = await tmp();
+    const client = await connect({ FAKE_RECORD: rec });
+    try {
+      const a = await client.callTool({ name: 'ask_claude_code', arguments: { prompt: 'x', env: { CLAUDE_CONFIG_DIR: '/autre' } } });
+      assert.equal(a.isError, true);
+      assert.match(a.content[0].text, /réservée/);
+      const b = await client.callTool({ name: 'ask_claude_code', arguments: { prompt: 'x', env_files: { TOKEN: '/nope/token' } } });
+      assert.equal(b.isError, true);
+      assert.match(b.content[0].text, /introuvable/);
+      const { existsSync } = await import('node:fs');
+      assert.equal(existsSync(rec), false);
+    } finally { await client.close(); }
+  });
+});

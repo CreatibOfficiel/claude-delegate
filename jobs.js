@@ -1,10 +1,14 @@
 // Jobs en arrière-plan : claude -p tourne détaché du serveur MCP, ses sorties vont dans un dossier par job.
 // Rien ne dépend de la durée d'attente d'un appel d'outil, et un job survit à un redémarrage de Desktop.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { buildArgs, childEnvFor, parseResult } from './lib.js';
+import { buildArgs, childEnvFor, commandFor, parseResult } from './lib.js';
+
+const RUNNER = fileURLToPath(new URL('./job-runner.js', import.meta.url));
+const WINDOWS = process.platform === 'win32';
 
 const read = (f) => (existsSync(f) ? readFileSync(f, 'utf8') : null);
 const readJson = (f) => JSON.parse(readFileSync(f, 'utf8'));
@@ -18,6 +22,8 @@ function jobDir(jobsDir, jobId) {
 }
 
 function killGroup(pid) {
+  // Windows n'a pas de groupes de processus : taskkill /T arrête le lanceur et claude avec lui.
+  if (WINDOWS) { spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); return; }
   try { process.kill(-pid, 'SIGTERM'); } catch {}
   setTimeout(() => { try { process.kill(-pid, 'SIGKILL'); } catch {} }, 2000).unref();
 }
@@ -29,20 +35,22 @@ export function startJob({ claudeBin = 'claude', jobsDir, prompt, cwd, sessionId
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'prompt.txt'), prompt);
 
-  // sh redirige les sorties vers des fichiers et note le code de sortie : le serveur peut mourir sans perdre le résultat.
-  // sh tourne dans le dossier de travail : les fichiers du job passent par $CDEL_JOB_DIR (chemin absolu).
-  const script = 'd="$CDEL_JOB_DIR"; "$0" "$@" < "$d/prompt.txt" > "$d/out.json" 2> "$d/err.txt"; echo $? > "$d/exit_code.tmp" && mv "$d/exit_code.tmp" "$d/exit_code"';
-  const child = spawn('/bin/sh', ['-c', script, claudeBin, ...buildArgs({ sessionId, allowedTools, permissionMode, model })], {
+  // Le lanceur (node job-runner.js) branche les fichiers du job sur claude et note son code de sortie.
+  const [cmd, args] = commandFor(claudeBin, buildArgs({ sessionId, allowedTools, permissionMode, model }));
+  const child = spawn(process.execPath, [RUNNER, dir, cmd, ...args], {
     cwd: cwd || undefined,
-    env: { ...childEnvFor({ configDir, env }), CDEL_JOB_DIR: dir },
-    detached: true, // groupe de processus à part : annulable d'un coup, survit au serveur
+    env: childEnvFor({ configDir, env }),
+    detached: true, // à part du serveur : annulable d'un coup, survit à son arrêt
     stdio: 'ignore',
+    windowsHide: true,
   });
   child.unref();
 
   const meta = {
     jobId, label: label || null, pid: child.pid, cwd: cwd || null, sessionId: sessionId || null,
     configDir: configDir || null, model: model || null, startedAt: new Date().toISOString(), jobTimeoutMs,
+    allowedTools: allowedTools || [],
+    envNames: Object.keys(env), // noms seulement, jamais les valeurs
     promptPreview: prompt.slice(0, 200),
   };
   writeFileSync(join(dir, 'meta.json'), JSON.stringify(meta, null, 2));

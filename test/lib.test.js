@@ -4,7 +4,8 @@ import { mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildArgs, parseResult, runClaude, loadConfig, accountStatus } from '../lib.js';
+import { writeFileSync } from 'node:fs';
+import { buildArgs, parseResult, runClaude, loadConfig, accountStatus, resolveCallEnv, mergeTools, commandFor } from '../lib.js';
 
 const FAKE = fileURLToPath(new URL('./fake-claude.js', import.meta.url));
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'cdel-')));
@@ -127,12 +128,82 @@ describe('loadConfig', () => {
   test('compte, dossier des jobs et durée max des jobs', () => {
     const d = loadConfig({ HOME: '/h' });
     assert.equal(d.configDir, '');
-    assert.equal(d.jobsDir, '/h/.claude-delegate/jobs');
+    assert.equal(d.jobsDir, join('/h', '.claude-delegate', 'jobs'));
     assert.equal(d.jobTimeoutMs, 3 * 3600_000);
     const c = loadConfig({ HOME: '/h', CLAUDE_DELEGATE_CONFIG_DIR: '/h/.claude-second', CLAUDE_DELEGATE_JOBS_DIR: '/j', CLAUDE_DELEGATE_JOB_TIMEOUT_MS: '5000' });
     assert.equal(c.configDir, '/h/.claude-second');
     assert.equal(c.jobsDir, '/j');
     assert.equal(c.jobTimeoutMs, 5000);
+  });
+});
+
+describe('loadConfig sous Windows', () => {
+  test('sans HOME : USERPROFILE sert de dossier personnel', () => {
+    const c = loadConfig({ USERPROFILE: 'C:\\Users\\x' });
+    assert.equal(c.defaultCwd, 'C:\\Users\\x');
+    assert.equal(c.jobsDir, join('C:\\Users\\x', '.claude-delegate', 'jobs'));
+  });
+});
+
+describe('resolveCallEnv (variables par appel)', () => {
+  test('lit le jeton dans le fichier, sans les blancs de fin', () => {
+    const f = join(tmp(), 'token');
+    writeFileSync(f, 'pat-123\r\n');
+    assert.deepEqual(resolveCallEnv({ envFiles: { HUBSPOT_TOKEN: f } }), { HUBSPOT_TOKEN: 'pat-123' });
+  });
+
+  test('variables simples et fichiers ensemble', () => {
+    const f = join(tmp(), 'token');
+    writeFileSync(f, 'secret');
+    assert.deepEqual(resolveCallEnv({ env: { PORTAL: 'edflex' }, envFiles: { TOKEN: f } }), { PORTAL: 'edflex', TOKEN: 'secret' });
+  });
+
+  test('rien demandé : rien ajouté', () => {
+    assert.deepEqual(resolveCallEnv(), {});
+    assert.deepEqual(resolveCallEnv({ env: undefined, envFiles: undefined }), {});
+  });
+
+  test('fichier absent : erreur qui nomme la variable et le chemin', () => {
+    assert.throws(() => resolveCallEnv({ envFiles: { TOKEN: '/nope/token' } }), /TOKEN.*\/nope\/token/);
+  });
+
+  test('refuse les variables qui changent le compte ou le binaire', () => {
+    for (const name of ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'PATH', 'Path', 'NODE_OPTIONS', 'HOME']) {
+      assert.throws(() => resolveCallEnv({ env: { [name]: 'x' } }), /réservée/, name);
+    }
+  });
+
+  test('refuse un nom de variable invalide', () => {
+    assert.throws(() => resolveCallEnv({ env: { 'A=B': 'x' } }), /invalide/);
+  });
+});
+
+describe('mergeTools (outils par appel)', () => {
+  test('ajoute aux outils du serveur, sans doublon', () => {
+    assert.deepEqual(mergeTools(['Read', 'Bash(git *)'], ['Bash(curl *)', 'Read', ' ']), ['Read', 'Bash(git *)', 'Bash(curl *)']);
+  });
+
+  test('sans ajout : les outils du serveur', () => {
+    assert.deepEqual(mergeTools(['Read'], undefined), ['Read']);
+  });
+});
+
+describe('commandFor', () => {
+  test('un script .js se lance avec node', () => {
+    assert.deepEqual(commandFor('/x/claude.js', ['-p']), [process.execPath, ['/x/claude.js', '-p']]);
+  });
+
+  test('un binaire se lance tel quel', () => {
+    assert.deepEqual(commandFor('claude', ['-p']), ['claude', ['-p']]);
+  });
+});
+
+describe('runClaude, variables par appel', () => {
+  test('la seconde session reçoit la variable', async () => {
+    const dir = tmp();
+    const record = join(dir, 'rec.json');
+    await runClaude({ claudeBin: FAKE, prompt: 'x', cwd: dir, env: { FAKE_RECORD: record, FAKE_PROBE: 'HUBSPOT_TOKEN', HUBSPOT_TOKEN: 'pat-9' } });
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).probe, 'pat-9');
   });
 });
 

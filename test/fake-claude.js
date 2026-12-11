@@ -21,6 +21,8 @@ process.stdin.on('end', () => {
       cwd: process.cwd(),
       token: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
       configDir: process.env.CLAUDE_CONFIG_DIR ?? null,
+      // FAKE_PROBE=NOM : enregistre la valeur de la variable NOM (vérifie qu'une variable par appel arrive bien).
+      probe: process.env.FAKE_PROBE ? (process.env[process.env.FAKE_PROBE] ?? null) : null,
     }));
   }
   const mode = process.env.FAKE_MODE ?? 'success';

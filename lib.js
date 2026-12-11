@@ -1,24 +1,64 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 const DEFAULT_TOOLS = ['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch'];
 
 export function loadConfig(env = process.env) {
   const list = env.CLAUDE_DELEGATE_ALLOWED_TOOLS;
+  // Windows n'a pas HOME : USERPROFILE, puis le dossier personnel du système.
+  const home = env.HOME || env.USERPROFILE || homedir();
   return {
     claudeBin: env.CLAUDE_BIN || 'claude',
-    defaultCwd: env.CLAUDE_DELEGATE_CWD || env.HOME,
-    allowedTools: list === undefined ? DEFAULT_TOOLS : list.split(',').map((s) => s.trim()).filter(Boolean),
+    defaultCwd: env.CLAUDE_DELEGATE_CWD || home,
+    allowedTools: list === undefined ? DEFAULT_TOOLS : splitTools(list),
     permissionMode: env.CLAUDE_DELEGATE_PERMISSION_MODE || '',
     // Modèle par défaut : sonnet, pour ne pas vider le forfait avec le modèle du terminal (Opus).
     model: env.CLAUDE_DELEGATE_MODEL || 'sonnet',
     timeoutMs: Number(env.CLAUDE_DELEGATE_TIMEOUT_MS) || 600_000,
     // Compte : dossier de config Claude Code de l'autre compte (CLAUDE_CONFIG_DIR). Vide = compte du terminal.
     configDir: env.CLAUDE_DELEGATE_CONFIG_DIR || '',
-    jobsDir: env.CLAUDE_DELEGATE_JOBS_DIR || join(env.HOME || '', '.claude-delegate', 'jobs'),
+    jobsDir: env.CLAUDE_DELEGATE_JOBS_DIR || join(home, '.claude-delegate', 'jobs'),
     jobTimeoutMs: env.CLAUDE_DELEGATE_JOB_TIMEOUT_MS === undefined ? 3 * 3600_000 : Number(env.CLAUDE_DELEGATE_JOB_TIMEOUT_MS),
   };
+}
+
+const splitTools = (s) => s.split(',').map((t) => t.trim()).filter(Boolean);
+
+// Outils de la seconde session : ceux du serveur, plus ceux demandés pour cet appel (sans doublon).
+export function mergeTools(base = [], extra = []) {
+  return [...new Set([...base, ...extra.map((t) => t.trim()).filter(Boolean)])];
+}
+
+// Variables qu'un appel ne peut pas fixer : elles choisissent le compte, le binaire ou le comportement de claude/node.
+const PROTECTED = /^(CLAUDE|ANTHROPIC|CDEL)_|^(PATH|PATHEXT|NODE_OPTIONS|COMSPEC|SYSTEMROOT|HOME|USERPROFILE)$/i;
+const VALID_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function checkName(name) {
+  if (!VALID_NAME.test(name)) throw new Error(`Nom de variable invalide : ${name}`);
+  if (PROTECTED.test(name)) throw new Error(`Variable réservée, non modifiable par appel : ${name}`);
+}
+
+// Variables propres à un appel. envFiles : { NOM: chemin } ; le serveur lit le fichier et passe son contenu
+// (sans les blancs de fin). Le secret ne transite donc ni par la conversation ni par les journaux de l'appelant.
+export function resolveCallEnv({ env = {}, envFiles = {} } = {}) {
+  const out = {};
+  for (const [name, value] of Object.entries(env)) {
+    checkName(name);
+    out[name] = String(value);
+  }
+  for (const [name, path] of Object.entries(envFiles)) {
+    checkName(name);
+    if (!existsSync(path)) throw new Error(`Fichier introuvable pour ${name} : ${path}`);
+    out[name] = readFileSync(path, 'utf8').replace(/\s+$/, '');
+  }
+  return out;
+}
+
+// Un claude en script .js (faux binaire des tests, installation npm) se lance avec node, sur tous les systèmes.
+export function commandFor(claudeBin, args) {
+  return /\.[cm]?js$/i.test(claudeBin) ? [process.execPath, [claudeBin, ...args]] : [claudeBin, args];
 }
 
 // Le prompt passe par stdin : pas de souci si il commence par « - » ou est très long.
@@ -58,7 +98,8 @@ export function childEnvFor({ configDir, env = {} } = {}) {
 
 export function accountStatus({ claudeBin = 'claude', configDir, env = {} }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(claudeBin, ['auth', 'status'], { env: childEnvFor({ configDir, env }), stdio: ['ignore', 'pipe', 'pipe'] });
+    const [cmd, args] = commandFor(claudeBin, ['auth', 'status']);
+    const child = spawn(cmd, args, { env: childEnvFor({ configDir, env }), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let out = '', err = '';
     child.stdout.on('data', (c) => (out += c));
     child.stderr.on('data', (c) => (err += c));
@@ -74,10 +115,8 @@ export function runClaude({ claudeBin = 'claude', prompt, cwd, sessionId, allowe
     if (cwd && !existsSync(cwd)) return reject(new Error(`Dossier introuvable : ${cwd}`));
 
     const childEnv = childEnvFor({ configDir, env });
-
-    const child = spawn(claudeBin, buildArgs({ sessionId, allowedTools, permissionMode, model }), {
-      cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    const [cmd, args] = commandFor(claudeBin, buildArgs({ sessionId, allowedTools, permissionMode, model }));
+    const child = spawn(cmd, args, { cwd, env: childEnv, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
 
     let stdout = '', stderr = '', timedOut = false;
     child.stdout.on('data', (c) => (stdout += c));
